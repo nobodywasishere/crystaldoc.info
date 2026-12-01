@@ -27,7 +27,8 @@ describe CrystalDoc::Builder do
     id = UUID.random.to_s
     service = File.join("/tmp", "crystaldoc-service-#{id}")
     Dir.mkdir(service, 0o700)
-    parent = {{ flag?(:linux) }} ? "/var/tmp" : service
+    parent = {{ flag?(:linux) }} ? File.join(Path.home, ".crystaldoc-workspaces") : service
+    Dir.mkdir_p(parent, 0o700)
     workspace = File.join(parent, "crystaldoc-build-#{id}")
     begin
       Dir.cd(service) do

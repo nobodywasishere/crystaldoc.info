@@ -203,14 +203,17 @@ class CrystalDoc::Builder
                File.real_path(current_dir)
              end
     {% if flag?(:linux) %}
-      # Firejail replaces /tmp for both dependency installation and compilation.
-      parent = "/var/tmp" if parent == "/tmp" || parent.starts_with?("/tmp/")
+      # Firejail mounts fresh filesystems at both /tmp and /var/tmp.
+      if parent == "/tmp" || parent.starts_with?("/tmp/") || parent == "/var/tmp" || parent.starts_with?("/var/tmp/")
+        parent = File.join(Path.home, ".crystaldoc-workspaces")
+        Dir.mkdir_p(parent, 0o700)
+      end
     {% end %}
     parent
   end
 
   # Each service checkout keeps its own lease files, including when Firejail
-  # requires the actual workspace to live under /var/tmp.
+  # requires the actual workspace to live outside the temporary checkout.
   private def reclaim_workspaces
     Dir.each_child(current_dir) do |name|
       next unless match = /\A\.crystaldoc-lease-([0-9a-f-]{36})\z/.match(name)
