@@ -1,5 +1,6 @@
 require "html"
 require "uuid"
+require "file_utils"
 
 class CrystalDoc::Builder
   Log = ::Log.for(self)
@@ -101,25 +102,7 @@ class CrystalDoc::Builder
       raise "Failed to build docs"
     end
 
-    post_process(build_dir, repo, version)
-
-    # make destination folder if necessary
-    Log.info { "#{idx}: Deleting destination folder..." }
-    execute("rm", ["-rf", repo_output_dir], current_dir)
-
-    # make destination folder if necessary
-    Log.info { "#{idx}: Creating destination folder..." }
-    unless execute("mkdir", ["-p", Path["public#{repo.path}"].expand.to_s], current_dir).success?
-      Log.error { "#{idx}: Failed to create destination folder" }
-      raise "Failed to create destination folder"
-    end
-
-    # move ./docs folder to destination folder
-    Log.info { "#{idx}: Copying docs to destination folder..." }
-    unless execute("mv", ["docs", repo_output_dir], build_dir).success?
-      Log.error { "#{idx}: Failed to copy docs to destination folder #{repo_output_dir}" }
-      raise "Failed to copy docs to destination folder #{repo_output_dir}"
-    end
+    publish_docs(build_dir, repo_output_dir, repo, version)
 
     true
   rescue ex
@@ -174,25 +157,7 @@ class CrystalDoc::Builder
       raise "Failed to build docs"
     end
 
-    post_process(build_dir, repo, version)
-
-    # make destination folder if necessary
-    Log.info { "#{idx}: Deleting destination folder..." }
-    execute("rm", ["-rf", repo_output_dir], current_dir)
-
-    # make destination folder if necessary
-    Log.info { "#{idx}: Creating destination folder..." }
-    unless execute("mkdir", ["-p", Path["public#{repo.path}"].expand.to_s], current_dir).success?
-      Log.error { "#{idx}: Failed to create destination folder" }
-      raise "Failed to create destination folder"
-    end
-
-    # move ./docs folder to destination folder
-    Log.info { "#{idx}: Copying docs to destination folder..." }
-    unless execute("mv", ["docs", repo_output_dir], build_dir).success?
-      Log.error { "#{idx}: Failed to copy docs to destination folder #{repo_output_dir}" }
-      raise "Failed to copy docs to destination folder #{repo_output_dir}"
-    end
+    publish_docs(build_dir, repo_output_dir, repo, version)
 
     true
   rescue ex
@@ -274,22 +239,7 @@ class CrystalDoc::Builder
       raise "Failed to build docs"
     end
 
-    post_process(build_dir, repo, version)
-
-    Log.info { "#{idx}: Deleting destination folder..." }
-    execute("rm", ["-rf", repo_output_dir], current_dir)
-
-    Log.info { "#{idx}: Creating destination folder..." }
-    unless execute("mkdir", ["-p", Path["public#{repo.path}"].expand.to_s], current_dir).success?
-      Log.error { "#{idx}: Failed to create destination folder" }
-      raise "Failed to create destination folder"
-    end
-
-    Log.info { "#{idx}: Copying docs to destination folder..." }
-    unless execute("mv", ["docs", repo_output_dir], build_dir).success?
-      Log.error { "#{idx}: Failed to copy docs to destination folder #{repo_output_dir}" }
-      raise "Failed to copy docs to destination folder #{repo_output_dir}"
-    end
+    publish_docs(build_dir, repo_output_dir, repo, version)
 
     true
   end
@@ -311,6 +261,50 @@ class CrystalDoc::Builder
     path = File.join(workspace_parent, "crystaldoc-build-#{UUID.random}")
     Dir.mkdir(path, 0o700)
     path
+  end
+
+  private def publish_docs(build_dir : String, destination : String, repo : Repo, version : String)
+    parent = File.dirname(destination)
+    Dir.mkdir_p(parent)
+    stage = File.join(current_dir, ".crystaldoc-stage-#{UUID.random}")
+    Dir.mkdir(stage, 0o700)
+    begin
+      docs = File.join(stage, "docs")
+      copy_docs(build_dir, docs)
+      post_process(docs, repo, version)
+      FileUtils.rm_r(destination) if File.info?(destination, follow_symlinks: false)
+      # mv also supports installations with public/ on a separate filesystem.
+      raise "Failed to publish documentation" unless execute("mv", [docs, destination], current_dir).success?
+    ensure
+      FileUtils.rm_rf(stage)
+    end
+  end
+
+  # The build has exited before publication starts. Only Crystal's trusted
+  # repository builds outside Firejail on the Linux service.
+  def copy_docs(build_dir : String, destination : String) : Nil
+    docs = File.join(build_dir, "docs")
+    raise "Expected a docs directory" unless File.info(docs, follow_symlinks: false).directory?
+    copy_directory(docs, destination)
+  end
+
+  private def copy_directory(source : String, destination : String) : Nil
+    Dir.mkdir(destination)
+    Dir.each_child(source) do |name|
+      entry = File.join(source, name)
+      target = File.join(destination, name)
+      # File::Info does not expose the hard-link count.
+      raise File::Error.from_errno("Cannot inspect documentation entry", file: entry) unless LibC.lstat(entry, out stat) == 0
+      case File::Info.new(stat).type
+      when .directory?
+        copy_directory(entry, target)
+      when .file?
+        raise "Hard-linked documentation entry: #{entry}" unless stat.st_nlink == 1
+        File.copy(entry, target)
+      else
+        raise "Unsupported documentation entry: #{entry}"
+      end
+    end
   end
 
   private def current_dir : String
@@ -513,7 +507,7 @@ class CrystalDoc::Builder
   private def post_process(folder : String, repo : Repo, version : String) : Nil
     Log.info { "#{idx}: Post processing..." }
 
-    CrystalDoc::Html.post_process("#{folder}/docs") do |html, _|
+    CrystalDoc::Html.post_process(folder) do |html, _|
       sidebar = html.css(".sidebar").first
       sidebar["style"] = "display: flex; flex-direction: column; padding-top: 8px"
 

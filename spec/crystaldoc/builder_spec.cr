@@ -65,3 +65,63 @@ describe CrystalDoc::Builder do
     builder.build_fossil(repo, "v0.11.2").should be_true
   end
 end
+
+private def with_output_tree(&)
+  root = File.join(Dir.tempdir, "crystaldoc-output-#{UUID.random}")
+  Dir.mkdir(root, 0o700)
+  begin
+    docs = File.join(root, "docs")
+    Dir.mkdir(docs)
+    yield root, docs, File.join(root, "staged")
+  ensure
+    FileUtils.rm_rf(root)
+  end
+end
+
+describe CrystalDoc::Builder, "#copy_docs" do
+  it "copies nested assets and gives the post-processor independent files" do
+    with_output_tree do |root, docs, staged|
+      Dir.mkdir("#{docs}/assets")
+      File.write("#{docs}/assets/.image", Bytes[0, 255])
+      File.write("#{docs}/index.html", "original")
+      CrystalDoc::Builder.new(0).copy_docs(root, staged)
+      File.read("#{staged}/assets/.image").to_slice.should eq(Bytes[0, 255])
+      File.write("#{staged}/index.html", "processed")
+      File.read("#{docs}/index.html").should eq("original")
+    end
+  end
+
+  {% for entry in ["index.html", "image.png", "subdir"] %}
+    it "rejects a symlink named {{ entry.id }}" do
+      with_output_tree do |root, docs, staged|
+        canary = File.join(root, "canary")
+        File.write(canary, "untouched")
+        File.symlink({{ entry }} == "subdir" ? root : canary, File.join(docs, {{ entry }}))
+        expect_raises(Exception, /Unsupported documentation entry/) { CrystalDoc::Builder.new(0).copy_docs(root, staged) }
+        File.read(canary).should eq("untouched")
+        File.info?(File.join(staged, {{ entry }}), follow_symlinks: false).should be_nil
+      end
+    end
+  {% end %}
+
+  it "rejects a linked docs root" do
+    with_output_tree do |root, docs, staged|
+      Dir.delete(docs)
+      File.symlink(root, docs)
+      expect_raises(Exception, /Expected a docs directory/) { CrystalDoc::Builder.new(0).copy_docs(root, staged) }
+      Dir.exists?(staged).should be_false
+    end
+  end
+
+  it "rejects hard links and FIFOs" do
+    with_output_tree do |root, docs, staged|
+      canary = File.join(root, "canary")
+      File.write(canary, "untouched")
+      File.link(canary, "#{docs}/asset")
+      expect_raises(Exception, /Hard-linked/) { CrystalDoc::Builder.new(0).copy_docs(root, staged) }
+      File.delete("#{docs}/asset")
+      Process.run("mkfifo", ["#{docs}/pipe"]).success?.should be_true
+      expect_raises(Exception, /Unsupported/) { CrystalDoc::Builder.new(0).copy_docs(root, staged + "-fifo") }
+    end
+  end
+end
