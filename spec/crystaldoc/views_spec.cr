@@ -19,6 +19,15 @@ describe CrystalDoc::Views do
       repo_data = Hash(CrystalDoc::Repo, CrystalDoc::Ext::Data?).new
       CrystalDoc::Views::RepoList.new(repo_list, repo_data).to_s.should be_a(String)
     end
+
+    it "preserves significant decimal digits in star counts" do
+      repo = CrystalDoc::Repo.new(1, "github", "owner", "project", "source_url")
+      repo_data = Hash(CrystalDoc::Repo, CrystalDoc::Ext::Data?).new
+      {1_080 => "1.08k", 18_000 => "18k"}.each do |stars, label|
+        repo_data[repo] = CrystalDoc::Ext::Data.new(stars, false)
+        CrystalDoc::Views::RepoList.new([repo], repo_data).to_s.should contain(">#{label} &#x2B50;</span>")
+      end
+    end
   end
 
   describe "#format_span" do
