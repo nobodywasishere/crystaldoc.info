@@ -23,6 +23,38 @@ describe CrystalDoc::Builder do
     end
   end
 
+  it "reclaims interrupted checkouts and stages once their worker releases the lease" do
+    id = UUID.random.to_s
+    service = File.join("/tmp", "crystaldoc-service-#{id}")
+    Dir.mkdir(service, 0o700)
+    parent = {{ flag?(:linux) }} ? "/var/tmp" : service
+    workspace = File.join(parent, "crystaldoc-build-#{id}")
+    begin
+      Dir.cd(service) do
+        lease_path = ".crystaldoc-lease-#{id}"
+        File.open(lease_path, "w") do |lease|
+          lease.flock_exclusive
+          Dir.mkdir(workspace, 0o700)
+          Dir.mkdir(File.join(workspace, "checkout"))
+          Dir.mkdir(File.join(workspace, "staged-docs"))
+          # Create descendants by relative name so their full path can exceed PATH_MAX.
+          script = %q(i=0; while [ "$i" -lt 24 ]; do mkdir "$1" && cd "$1" || exit 1; i=$((i + 1)); done)
+          Process.run("sh", ["-c", script, "sh", "x" * 200], chdir: workspace).success?.should be_true
+          CrystalDoc::Builder.new(1)
+          Dir.exists?(File.join(workspace, "checkout")).should be_true
+          Dir.exists?(File.join(workspace, "staged-docs")).should be_true
+          File.exists?(lease_path).should be_true
+        end
+        CrystalDoc::Builder.new(1)
+        Dir.exists?(workspace).should be_false
+        File.exists?(lease_path).should be_false
+      end
+    ensure
+      Process.run("rm", ["-rf", workspace])
+      FileUtils.rm_rf(service)
+    end
+  end
+
   context "returns true" do
     it "if doc generation succeeds" do
       builder = CrystalDoc::Builder.new(0)

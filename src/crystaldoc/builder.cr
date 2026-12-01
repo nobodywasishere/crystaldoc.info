@@ -9,6 +9,7 @@ class CrystalDoc::Builder
   getter idx : Int32
 
   def initialize(@idx)
+    reclaim_workspaces
   end
 
   def search_for_jobs(db : Queriable)
@@ -70,8 +71,12 @@ class CrystalDoc::Builder
   end
 
   def build_git(repo : Repo, version : String) : Bool
-    build_dir = new_build_directory()
-    repo_output_dir = Path["public#{repo.path}/#{version}"].expand.to_s
+    with_workspace(repo, version) do |build_dir, repo_output_dir|
+      build_git_inner(repo, version, build_dir, repo_output_dir)
+    end
+  end
+
+  private def build_git_inner(repo : Repo, version : String, build_dir : String, repo_output_dir : String) : Bool
     Log.info { "#{idx}: Repo output dir: #{repo_output_dir}" }
 
     unless git_clone_repo(repo.source_url, build_dir).success?
@@ -105,32 +110,15 @@ class CrystalDoc::Builder
     publish_docs(build_dir, repo_output_dir, repo, version)
 
     true
-  rescue ex
-    Log.error { "#{idx}: Builder Exception: #{ex.inspect}\n  #{ex.backtrace.join("\n  ")}" }
-
-    unless repo_output_dir.nil?
-      # remove destination folder
-      execute("rm", ["-rf", repo_output_dir], current_dir)
-
-      # re-create destination folder
-      execute("mkdir", ["-p", repo_output_dir], current_dir)
-
-      # render build failure template
-      File.write "#{repo_output_dir}/index.html",
-        CrystalDoc::Views::BuildFailureTemplate.new(repo.source_url)
-    end
-
-    false
-  ensure
-    unless build_dir.nil?
-      # ensure removal of temp folder
-      execute("rm", ["-rf", build_dir], current_dir)
-    end
   end
 
   def build_crystal(repo : Repo, version : String) : Bool
-    build_dir = new_build_directory
-    repo_output_dir = Path["public#{repo.path}/#{version}"].expand.to_s
+    with_workspace(repo, version) do |build_dir, repo_output_dir|
+      build_crystal_inner(repo, version, build_dir, repo_output_dir)
+    end
+  end
+
+  private def build_crystal_inner(repo : Repo, version : String, build_dir : String, repo_output_dir : String) : Bool
     Log.info { "#{idx}: Repo output dir: #{repo_output_dir}" }
 
     unless git_clone_repo(repo.source_url, build_dir).success?
@@ -160,51 +148,12 @@ class CrystalDoc::Builder
     publish_docs(build_dir, repo_output_dir, repo, version)
 
     true
-  rescue ex
-    Log.error { "#{idx}: Builder Exception: #{ex.inspect}\n  #{ex.backtrace.join("\n  ")}" }
-
-    unless repo_output_dir.nil?
-      # remove destination folder
-      execute("rm", ["-rf", repo_output_dir], current_dir)
-
-      # re-create destination folder
-      execute("mkdir", ["-p", repo_output_dir], current_dir)
-
-      # render build failure template
-      File.write "#{repo_output_dir}/index.html",
-        CrystalDoc::Views::BuildFailureTemplate.new(repo.source_url)
-    end
-
-    false
-  ensure
-    unless build_dir.nil?
-      # ensure removal of temp folder
-      execute("rm", ["-rf", build_dir], current_dir)
-    end
   end
 
   def build_fossil(repo : Repo, version : String) : Bool
-    workspace = new_build_directory
-    build_dir = File.join(workspace, "checkout")
-    fossil_file = File.join(workspace, "repo.fossil")
-    Dir.mkdir(build_dir)
-    repo_output_dir = Path["public#{repo.path}/#{version}"].expand.to_s
-
-    build_fossil_inner(repo, version, build_dir, fossil_file, repo_output_dir)
-  rescue ex
-    Log.error { "#{idx}: Builder Exception: #{ex.inspect}\n  #{ex.backtrace.join("\n  ")}" }
-
-    unless repo_output_dir.nil?
-      execute("rm", ["-rf", repo_output_dir], current_dir)
-      execute("mkdir", ["-p", repo_output_dir], current_dir)
-      File.write "#{repo_output_dir}/index.html",
-        CrystalDoc::Views::BuildFailureTemplate.new(repo.source_url)
-    end
-
-    false
-  ensure
-    unless workspace.nil?
-      execute("rm", ["-rf", workspace], current_dir)
+    with_workspace(repo, version) do |build_dir, repo_output_dir|
+      fossil_file = File.join(File.dirname(build_dir), "repo.fossil")
+      build_fossil_inner(repo, version, build_dir, fossil_file, repo_output_dir)
     end
   end
 
@@ -257,27 +206,80 @@ class CrystalDoc::Builder
     parent
   end
 
-  private def new_build_directory : String
-    path = File.join(workspace_parent, "crystaldoc-build-#{UUID.random}")
-    Dir.mkdir(path, 0o700)
-    path
+  # Each service checkout keeps its own lease files, including when Firejail
+  # requires the actual workspace to live under /var/tmp.
+  private def reclaim_workspaces
+    Dir.each_child(current_dir) do |name|
+      next unless match = /\A\.crystaldoc-lease-([0-9a-f-]{36})\z/.match(name)
+      begin
+        lease = File.open(name)
+      rescue File::NotFoundError
+        next
+      end
+      begin
+        begin
+          lease.flock_exclusive(blocking: false)
+        rescue ex : IO::Error
+          next if ex.os_error == Errno::EWOULDBLOCK || ex.os_error == Errno::EAGAIN
+          raise ex
+        end
+        cleanup_workspace(match[1], name)
+      ensure
+        lease.close
+      end
+    end
+  end
+
+  private def cleanup_workspace(id, lease_path)
+    workspace = File.join(workspace_parent, "crystaldoc-build-#{id}")
+    unless execute("rm", ["-rf", workspace], current_dir).success?
+      Log.error { "#{idx}: Failed to reclaim workspace #{workspace}" }
+      return
+    end
+    File.delete?(lease_path)
+  rescue ex : File::Error
+    Log.error(exception: ex) { "#{idx}: Failed to reclaim workspace #{workspace}" }
+  end
+
+  private def with_workspace(repo, version, &)
+    destination = Path["public#{repo.path}/#{version}"].expand.to_s
+    loop do
+      id = UUID.random.to_s
+      lease_path = File.join(current_dir, ".crystaldoc-lease-#{id}")
+      File.open(lease_path, "w", perm: 0o600) do |lease|
+        lease.flock_exclusive
+        # A restarting worker may have reclaimed the lease between open and flock.
+        next unless File.exists?(lease_path)
+        workspace = File.join(workspace_parent, "crystaldoc-build-#{id}")
+        Dir.mkdir(workspace, 0o700)
+        begin
+          checkout = File.join(workspace, "checkout")
+          Dir.mkdir(checkout)
+          return yield checkout, destination
+        ensure
+          cleanup_workspace(id, lease_path)
+        end
+      end
+    end
+  rescue ex
+    Log.error { "#{idx}: Builder Exception: #{ex.inspect}\n  #{ex.backtrace.join("\n  ")}" }
+    if destination
+      execute("rm", ["-rf", destination], current_dir)
+      execute("mkdir", ["-p", destination], current_dir)
+      File.write "#{destination}/index.html", CrystalDoc::Views::BuildFailureTemplate.new(repo.source_url)
+    end
+    false
   end
 
   private def publish_docs(build_dir : String, destination : String, repo : Repo, version : String)
     parent = File.dirname(destination)
     Dir.mkdir_p(parent)
-    stage = File.join(current_dir, ".crystaldoc-stage-#{UUID.random}")
-    Dir.mkdir(stage, 0o700)
-    begin
-      docs = File.join(stage, "docs")
-      copy_docs(build_dir, docs)
-      post_process(docs, repo, version)
-      FileUtils.rm_r(destination) if File.info?(destination, follow_symlinks: false)
-      # mv also supports installations with public/ on a separate filesystem.
-      raise "Failed to publish documentation" unless execute("mv", [docs, destination], current_dir).success?
-    ensure
-      FileUtils.rm_rf(stage)
-    end
+    docs = File.join(File.dirname(build_dir), "staged-docs")
+    copy_docs(build_dir, docs)
+    post_process(docs, repo, version)
+    FileUtils.rm_r(destination) if File.info?(destination, follow_symlinks: false)
+    # mv also supports installations with public/ on a separate filesystem.
+    raise "Failed to publish documentation" unless execute("mv", [docs, destination], current_dir).success?
   end
 
   # The build has exited before publication starts. Only Crystal's trusted
