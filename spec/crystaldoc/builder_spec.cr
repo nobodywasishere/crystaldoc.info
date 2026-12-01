@@ -38,8 +38,13 @@ describe CrystalDoc::Builder do
           Dir.mkdir(File.join(workspace, "checkout"))
           Dir.mkdir(File.join(workspace, "staged-docs"))
           # Create descendants by relative name so their full path can exceed PATH_MAX.
-          script = %q(i=0; while [ "$i" -lt 24 ]; do mkdir "$1" && cd "$1" || exit 1; i=$((i + 1)); done)
-          Process.run("sh", ["-c", script, "sh", "x" * 200], chdir: workspace).success?.should be_true
+          Dir.cd(workspace) do
+            component = "x" * 200
+            24.times do
+              Dir.mkdir(component)
+              Dir.cd(component)
+            end
+          end
           CrystalDoc::Builder.new(1)
           Dir.exists?(File.join(workspace, "checkout")).should be_true
           Dir.exists?(File.join(workspace, "staged-docs")).should be_true
