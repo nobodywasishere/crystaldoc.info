@@ -1,4 +1,5 @@
 require "html"
+require "uuid"
 
 class CrystalDoc::Builder
   Log = ::Log.for(self)
@@ -68,11 +69,9 @@ class CrystalDoc::Builder
   end
 
   def build_git(repo : Repo, version : String) : Bool
-    build_dir = Path["#{repo.service}-#{repo.username}-#{repo.project_name}-#{version}"].expand.to_s
+    build_dir = new_build_directory()
     repo_output_dir = Path["public#{repo.path}/#{version}"].expand.to_s
     Log.info { "#{idx}: Repo output dir: #{repo_output_dir}" }
-
-    execute("rm", ["-rf", build_dir], current_dir)
 
     unless git_clone_repo(repo.source_url, build_dir).success?
       Log.error { "#{idx}: Failed to clone URL: #{repo.source_url}" }
@@ -147,11 +146,9 @@ class CrystalDoc::Builder
   end
 
   def build_crystal(repo : Repo, version : String) : Bool
-    build_dir = Path["#{repo.service}-#{repo.username}-#{repo.project_name}-#{version}"].expand.to_s
+    build_dir = new_build_directory
     repo_output_dir = Path["public#{repo.path}/#{version}"].expand.to_s
     Log.info { "#{idx}: Repo output dir: #{repo_output_dir}" }
-
-    execute("rm", ["-rf", build_dir], current_dir)
 
     unless git_clone_repo(repo.source_url, build_dir).success?
       Log.error { "#{idx}: Failed to clone URL: #{repo.source_url}" }
@@ -222,8 +219,10 @@ class CrystalDoc::Builder
   end
 
   def build_fossil(repo : Repo, version : String) : Bool
-    build_dir = Path["#{repo.service}-#{repo.username}-#{repo.project_name}-#{version}"].expand.to_s
-    fossil_file = build_dir + ".fossil"
+    workspace = new_build_directory
+    build_dir = File.join(workspace, "checkout")
+    fossil_file = File.join(workspace, "repo.fossil")
+    Dir.mkdir(build_dir)
     repo_output_dir = Path["public#{repo.path}/#{version}"].expand.to_s
 
     build_fossil_inner(repo, version, build_dir, fossil_file, repo_output_dir)
@@ -239,21 +238,13 @@ class CrystalDoc::Builder
 
     false
   ensure
-    unless build_dir.nil?
-      execute("rm", ["-rf", build_dir], current_dir)
-    end
-
-    unless fossil_file.nil?
-      execute("rm", ["-rf", fossil_file], current_dir)
+    unless workspace.nil?
+      execute("rm", ["-rf", workspace], current_dir)
     end
   end
 
   private def build_fossil_inner(repo : Repo, version : String, build_dir : String, fossil_file : String, repo_output_dir : String) : Bool
     Log.info { "#{idx}: Repo output dir: #{repo_output_dir}" }
-
-    execute("rm", ["-rf", build_dir], current_dir)
-    execute("rm", ["-rf", fossil_file], current_dir)
-    Dir.mkdir_p(build_dir)
 
     unless fossil_clone(repo.source_url, fossil_file).success?
       Log.error { "#{idx}: Failed to clone repo" }
@@ -301,6 +292,25 @@ class CrystalDoc::Builder
     end
 
     true
+  end
+
+  private def workspace_parent : String
+    parent = if File.responds_to?(:realpath)
+               File.realpath(current_dir)
+             else
+               File.real_path(current_dir)
+             end
+    {% if flag?(:linux) %}
+      # Firejail replaces /tmp for both dependency installation and compilation.
+      parent = "/var/tmp" if parent == "/tmp" || parent.starts_with?("/tmp/")
+    {% end %}
+    parent
+  end
+
+  private def new_build_directory : String
+    path = File.join(workspace_parent, "crystaldoc-build-#{UUID.random}")
+    Dir.mkdir(path, 0o700)
+    path
   end
 
   private def current_dir : String
@@ -409,7 +419,7 @@ class CrystalDoc::Builder
       folder: folder,
       # Need to be able to create the shard.lock if it doesn't exist
       rw_dirs: [folder],
-      ro_dirs: [Path[folder].parent.to_s],
+      ro_dirs: [current_dir, workspace_parent].uniq,
       networking: true
     )
   end
@@ -429,7 +439,7 @@ class CrystalDoc::Builder
       ],
       folder: folder,
       rw_dirs: ["#{folder}/docs"],
-      ro_dirs: [folder],
+      ro_dirs: [current_dir, workspace_parent, Path.home.to_s, folder].uniq,
       networking: false
     )
   end
@@ -468,6 +478,13 @@ class CrystalDoc::Builder
     fj_args += rw_dirs.map { |dir| "--read-write=#{dir}" }
 
     fj_args += ["--net=none"] unless networking
+    fj_args += [
+      "--blacklist=#{Path["config.yml"].expand}",
+      "--private-tmp",
+      "--env=CRYSTAL_CACHE_DIR=/tmp/crystal-cache",
+      "--dbus-user=none",
+      "--dbus-system=none",
+    ]
 
     {% if flag?(:darwin) %}
       fj_cmd = cmd
