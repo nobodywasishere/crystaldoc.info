@@ -5,6 +5,9 @@ require "file_utils"
 class CrystalDoc::Builder
   Log = ::Log.for(self)
 
+  MAX_DOC_BYTES   = 512_i64 * 1024 * 1024
+  MAX_DOC_ENTRIES = 50_000
+
   getter log = Log
   getter idx : Int32
 
@@ -284,29 +287,44 @@ class CrystalDoc::Builder
 
   # The build has exited before publication starts. Only Crystal's trusted
   # repository builds outside Firejail on the Linux service.
-  def copy_docs(build_dir : String, destination : String) : Nil
+  def copy_docs(build_dir : String, destination : String, *, max_bytes : Int64 = MAX_DOC_BYTES, max_entries : Int32 = MAX_DOC_ENTRIES) : Nil
     docs = File.join(build_dir, "docs")
     raise "Expected a docs directory" unless File.info(docs, follow_symlinks: false).directory?
-    copy_directory(docs, destination)
+    raise "Documentation exceeds staging entry limit" if max_entries <= 0
+    entries_left = max_entries - 1                      # Include the docs root.
+    stage_directory(docs, nil, max_bytes, entries_left) # Preflight the entire tree before writing.
+    stage_directory(docs, destination, max_bytes, entries_left)
   end
 
-  private def copy_directory(source : String, destination : String) : Nil
-    Dir.mkdir(destination)
+  private def stage_directory(source : String, destination : String?, bytes_left : Int64, entries_left : Int32) : Tuple(Int64, Int32)
+    Dir.mkdir(destination) if destination
     Dir.each_child(source) do |name|
+      raise "Documentation exceeds staging entry limit" if entries_left <= 0
+      entries_left -= 1
       entry = File.join(source, name)
-      target = File.join(destination, name)
+      target = File.join(destination, name) if destination
       # File::Info does not expose the hard-link count.
       raise File::Error.from_errno("Cannot inspect documentation entry", file: entry) unless LibC.lstat(entry, out stat) == 0
       case File::Info.new(stat).type
       when .directory?
-        copy_directory(entry, target)
+        bytes_left, entries_left = stage_directory(entry, target, bytes_left, entries_left)
       when .file?
         raise "Hard-linked documentation entry: #{entry}" unless stat.st_nlink == 1
-        File.copy(entry, target)
+        size = stat.st_size
+        raise "Documentation exceeds staging limit" if size > bytes_left
+        bytes_left -= size
+        next unless target
+        File.open(entry) do |input|
+          File.open(target, "w", perm: input.info.permissions) do |output|
+            copied = IO.copy(input, output, size)
+            raise "Documentation changed during staging" unless copied == size && input.read_byte.nil?
+          end
+        end
       else
         raise "Unsupported documentation entry: #{entry}"
       end
     end
+    {bytes_left, entries_left}
   end
 
   private def current_dir : String

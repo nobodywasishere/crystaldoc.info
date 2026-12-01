@@ -123,6 +123,37 @@ describe CrystalDoc::Builder, "#copy_docs" do
     end
   end
 
+  it "counts logical bytes across nested assets before staging any files" do
+    with_output_tree do |root, docs, staged|
+      Dir.mkdir("#{docs}/assets")
+      File.open("#{docs}/assets/image.bin", "w") { |file| file.truncate(4096) }
+      File.write("#{docs}/index.html", "abcd")
+      builder = CrystalDoc::Builder.new(0)
+      expect_raises(Exception, /exceeds staging limit/) do
+        builder.copy_docs(root, staged, max_bytes: 4099)
+      end
+      Dir.exists?(staged).should be_false
+      builder.copy_docs(root, staged, max_bytes: 4100)
+      File.size("#{staged}/assets/image.bin").should eq(4096)
+    end
+  end
+
+  it "counts directories and empty files across siblings before creating the stage" do
+    with_output_tree do |root, docs, staged|
+      %w[a b].each do |name|
+        Dir.mkdir("#{docs}/#{name}")
+        File.touch("#{docs}/#{name}/empty")
+      end
+      builder = CrystalDoc::Builder.new(0)
+      expect_raises(Exception, /exceeds staging entry limit/) do
+        builder.copy_docs(root, staged, max_bytes: 0, max_entries: 4)
+      end
+      Dir.exists?(staged).should be_false
+      builder.copy_docs(root, staged, max_bytes: 0, max_entries: 5)
+      File.file?("#{staged}/b/empty").should be_true
+    end
+  end
+
   {% for entry in ["index.html", "image.png", "subdir"] %}
     it "rejects a symlink named {{ entry.id }}" do
       with_output_tree do |root, docs, staged|
